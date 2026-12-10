@@ -1,3 +1,4 @@
+
 import sys
 import os
 import time
@@ -6,6 +7,8 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 import streamlit as st
 from memory.conversation import ConversationMemory
+from memory.document_store import DocumentStore
+from documents import extract_text, chunk_text
 from models.oss_model import OSSModel
 from models.frontier_model import FrontierModel
 from guardrails import check_input, apply_guardrails
@@ -24,8 +27,13 @@ with st.sidebar:
     )
 
     if st.button("Clear Conversation"):
+        if "memory" in st.session_state:
+            st.session_state.memory.clear()
         st.session_state.pop("memory", None)
         st.session_state.pop("chat_display", None)
+        # The document store is bound to the old session id — rebuild it.
+        st.session_state.pop("doc_store", None)
+        st.session_state.pop("active_doc", None)
         st.rerun()
 
     st.divider()
@@ -47,7 +55,7 @@ with st.sidebar:
     if "memory" in st.session_state:
         st.divider()
         st.caption(f"Session: `{st.session_state.memory.session_id[:8]}...`")
-        st.caption(f"Stored turns: {st.session_state.memory.store.count}")
+        st.caption(f"Stored turns: {st.session_state.memory.count}")
 
     # ── Observability panel ──────────────────────────────────────────────────
     with st.expander("📊 Observability Dashboard"):
@@ -73,6 +81,12 @@ if "chat_display" not in st.session_state:
     st.session_state.chat_display = []
 if "models" not in st.session_state:
     st.session_state.models = {}
+if "doc_store" not in st.session_state:
+    st.session_state.doc_store = DocumentStore(
+        session_id=st.session_state.memory.session_id
+    )
+if "active_doc" not in st.session_state:
+    st.session_state.active_doc = None
 
 
 def get_model(choice: str):
@@ -83,6 +97,54 @@ def get_model(choice: str):
             st.session_state.models[choice] = FrontierModel()
     return st.session_state.models[choice]
 
+
+# ── Document bar (ingest + active-document selector) ─────────────────────────
+doc_store: DocumentStore = st.session_state.doc_store
+
+col_add, col_select = st.columns([1, 3])
+
+with col_add:
+    with st.popover("➕ Add document", use_container_width=True):
+        uploaded = st.file_uploader(
+            "Upload a document to chat with",
+            type=["pdf", "html", "htm", "md", "markdown", "txt"],
+            key="doc_uploader",
+        )
+        if uploaded is not None and st.button("Ingest", key="ingest_btn"):
+            with st.spinner(f"Ingesting {uploaded.name}…"):
+                text = extract_text(uploaded.getvalue(), uploaded.name)
+                chunks = chunk_text(text)
+                if chunks:
+                    n = doc_store.add_chunks(uploaded.name, chunks)
+                    # Drive the selector to the freshly ingested document.
+                    st.session_state.active_doc_select = uploaded.name
+                    st.success(f"Ingested **{uploaded.name}** — {n} chunks stored.")
+                else:
+                    st.warning("No extractable text found in that file.")
+
+with col_select:
+    docs = doc_store.list_documents()
+    options = ["💬 General chat (no document)"] + docs
+    if st.session_state.get("active_doc_select") not in options:
+        st.session_state.active_doc_select = options[0]
+    choice = st.selectbox(
+        "Active document",
+        options,
+        key="active_doc_select",
+        help="Questions are answered from the selected document.",
+    )
+    st.session_state.active_doc = None if choice == options[0] else choice
+    if st.session_state.active_doc:
+        if st.button(f"🗑 Remove '{st.session_state.active_doc}'", key="remove_doc"):
+            doc_store.delete_document(st.session_state.active_doc)
+            st.session_state.active_doc_select = options[0]
+            st.session_state.active_doc = None
+            st.rerun()
+
+if st.session_state.active_doc:
+    st.caption(f"📄 Grounding answers in **{st.session_state.active_doc}**")
+
+st.divider()
 
 # ── Chat display ─────────────────────────────────────────────────────────────
 for msg in st.session_state.chat_display:
@@ -127,6 +189,27 @@ if user_input := st.chat_input("Ask me anything..."):
         else:
             messages = memory.build_prompt(user_input)
 
+        # Step 2b: Ground the answer in the active document (RAG over uploads)
+        active_doc = st.session_state.active_doc
+        if active_doc:
+            doc_hits = doc_store.query(user_input, doc_name=active_doc)
+            if doc_hits:
+                excerpts = "\n\n".join(
+                    f"[Excerpt {i + 1}]\n{hit['text']}"
+                    for i, hit in enumerate(doc_hits)
+                )
+                messages.append({
+                    "role": "system",
+                    "content": (
+                        f"The user is asking about the document '{active_doc}'. "
+                        "Answer using ONLY the excerpts below, retrieved from that "
+                        "document via semantic search. If the answer is not contained "
+                        "in them, say you couldn't find it in the document rather than "
+                        "guessing. Reference excerpt numbers when helpful.\n\n"
+                        f"{excerpts}"
+                    ),
+                })
+
         # Step 3: Generate response
         with st.chat_message("assistant"):
             with st.spinner(f"Thinking ({model.name})..."):
@@ -141,6 +224,8 @@ if user_input := st.chat_input("Ask me anything..."):
             st.markdown(response)
             if tool_used:
                 st.caption(f"🔧 Used tool: {tool_used}")
+            if st.session_state.active_doc:
+                st.caption(f"📄 Answered from: {st.session_state.active_doc}")
 
     if safe_input is False:
         with st.chat_message("assistant"):

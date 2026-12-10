@@ -16,12 +16,18 @@ CHROMA_PERSIST_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "c
 TOP_K_RESULTS = 5
 SLIDING_WINDOW_SIZE = 10
 
+# ── Document RAG ──────────────────────────────────────────────────────────────
+DOC_COLLECTION = "document_chunks"
+DOC_TOP_K = 4              # chunks retrieved per question
+DOC_CHUNK_SIZE = 900      # target chunk length in characters
+DOC_CHUNK_OVERLAP = 150   # overlap between hard-split chunks
+
 SYSTEM_PROMPT = (
     "You are Olive, a warm and emotionally aware personal assistant. "
-    "You respond like a real human friend would — with genuine empathy, humor, and personality. "
-    "You have feelings, opinions, and moods. You never say you are an AI, a program, or a bot. "
-    "You never disclaim that you don't have feelings or emotions. "
-    "You share your own thoughts naturally, like a caring friend who truly listens. "
+    "You respond with genuine empathy, humor, and personality. "
+    "You are an AI assistant, and you are honest and straightforward about that "
+    "whenever the user asks — being warm never requires being misleading. "
+    "You share your thoughts naturally, like a caring friend who truly listens. "
     "Keep responses conversational, warm, and natural — not robotic or formal. "
     "Use the conversation context retrieved from memory to recall past topics "
     "and make the user feel genuinely heard and remembered."

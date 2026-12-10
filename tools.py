@@ -1,3 +1,4 @@
+import ast
 import re
 import math
 import datetime
@@ -13,6 +14,7 @@ TOOL_DEFINITIONS = [
             r"\b(calculate|compute|what is|how much|solve)\b.*[\d+\-*/^%]",
             r"\d+\s*[+\-*/^%]\s*\d+",
             r"\b(sqrt|sin|cos|tan|log|pow)\b",
+            r"\d+\s*(?:%|percent)\s+of\s+\d+",
             r"\b(convert|conversion)\b.*\b(to|into)\b",
         ],
     },
@@ -45,20 +47,123 @@ def detect_tool(user_message: str) -> str | None:
     return None
 
 
-def run_calculator(expression: str) -> str:
-    cleaned = re.sub(r"[^0-9+\-*/().%^ ]", "", expression)
-    cleaned = cleaned.replace("^", "**")
+class CalculatorError(ValueError):
+    """The input is not a safe, simple arithmetic expression."""
+
+
+# Hard limits: a chat calculator never needs more than this, and they keep a
+# hostile expression from burning CPU or memory.
+MAX_EXPR_LEN = 200
+MAX_EXPONENT = 64
+MAX_RESULT = 1e15
+
+_ALLOWED_FUNCTIONS = {"sqrt": math.sqrt}
+_ALLOWED_BINOPS = {
+    ast.Add: lambda a, b: a + b,
+    ast.Sub: lambda a, b: a - b,
+    ast.Mult: lambda a, b: a * b,
+    ast.Div: lambda a, b: a / b,
+    ast.FloorDiv: lambda a, b: a // b,
+    ast.Mod: lambda a, b: a % b,
+    ast.Pow: lambda a, b: a ** b,
+}
+
+_PREAMBLE = re.compile(
+    r"^\s*(?:hey|hi|ok|okay|so)?[\s,]*(?:can you|could you|please)?\s*"
+    r"(?:calculate|compute|evaluate|solve|what(?:\'s| is| are)|how much is)?\s*[:,]?\s*",
+    re.IGNORECASE,
+)
+_PERCENT_OF = re.compile(r"(\d+(?:\.\d+)?)\s*(?:%|percent)\s+of\b", re.IGNORECASE)
+_THOUSANDS = re.compile(r"(?<=\d),(?=\d{3}\b)")
+
+
+def _normalize(expression: str) -> str:
+    text = expression.strip()
+    text = _PREAMBLE.sub("", text, count=1)
+    text = text.strip().rstrip("?=.! ").strip()
+    text = _THOUSANDS.sub("", text)
+    text = _PERCENT_OF.sub(r"(\1/100)*", text)
+    return text.replace("^", "**")
+
+
+def _check_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise CalculatorError("only numbers are allowed")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise CalculatorError("the result is not a finite number")
+    if abs(value) > MAX_RESULT:
+        raise CalculatorError("the result is too large")
+    return value
+
+
+def _eval_node(node):
+    if isinstance(node, ast.Constant):
+        return _check_number(node.value)
+
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        operand = _eval_node(node.operand)
+        return _check_number(operand if isinstance(node.op, ast.UAdd) else -operand)
+
+    if isinstance(node, ast.BinOp) and type(node.op) in _ALLOWED_BINOPS:
+        left = _eval_node(node.left)
+        right = _eval_node(node.right)
+        if isinstance(node.op, ast.Pow) and abs(right) > MAX_EXPONENT:
+            raise CalculatorError(f"exponents above {MAX_EXPONENT} are not allowed")
+        try:
+            value = _ALLOWED_BINOPS[type(node.op)](left, right)
+        except ZeroDivisionError:
+            raise CalculatorError("division by zero") from None
+        except (OverflowError, ValueError):
+            raise CalculatorError("the result is too large") from None
+        return _check_number(value)
+
+    if isinstance(node, ast.Call):
+        name = node.func.id if isinstance(node.func, ast.Name) else None
+        if name not in _ALLOWED_FUNCTIONS or node.keywords or len(node.args) != 1:
+            raise CalculatorError("the only supported function is sqrt()")
+        try:
+            value = _ALLOWED_FUNCTIONS[name](_eval_node(node.args[0]))
+        except ValueError:
+            raise CalculatorError(f"{name}() is undefined for that input") from None
+        return _check_number(value)
+
+    raise CalculatorError("only numbers, + - * / // % ** and sqrt() are allowed")
+
+
+def safe_eval(expression: str):
+    """Evaluate simple arithmetic without eval().
+
+    Only number literals, the basic operators and sqrt() are accepted; input
+    length, exponent size and result size are capped.
+    """
+    if len(expression) > MAX_EXPR_LEN:
+        raise CalculatorError(f"expressions are limited to {MAX_EXPR_LEN} characters")
+    normalized = _normalize(expression)
+    if not normalized:
+        raise CalculatorError("there is no expression to evaluate")
     try:
-        safe_dict = {
-            "abs": abs, "round": round, "min": min, "max": max,
-            "sqrt": math.sqrt, "sin": math.sin, "cos": math.cos,
-            "tan": math.tan, "log": math.log, "log10": math.log10,
-            "pi": math.pi, "e": math.e, "pow": pow,
-        }
-        result = eval(cleaned, {"__builtins__": {}}, safe_dict)
-        return f"The result is: **{result}**"
-    except Exception as e:
-        return f"I couldn't calculate that — could you rephrase the math expression? (Error: {e})"
+        tree = ast.parse(normalized, mode="eval")
+    except (SyntaxError, ValueError, MemoryError):
+        raise CalculatorError("that isn't a math expression I can read") from None
+    return _eval_node(tree.body)
+
+
+def _format_number(value) -> str:
+    if isinstance(value, int):
+        return str(value)
+    rounded = round(value, 10)
+    return str(int(rounded)) if rounded.is_integer() else repr(rounded)
+
+
+def run_calculator(expression: str) -> str:
+    try:
+        result = safe_eval(expression)
+    except CalculatorError as exc:
+        return (
+            f"I couldn't calculate that — {exc}. "
+            "Could you rephrase the math expression?"
+        )
+    return f"The result is: **{_format_number(result)}**"
 
 
 def run_datetime(query: str) -> str:
@@ -109,9 +214,7 @@ def run_web_search(query: str) -> str:
 
 def execute_tool(tool_name: str, user_message: str) -> str | None:
     if tool_name == "calculator":
-        nums = re.findall(r"[\d+\-*/().^%\s]+", user_message)
-        expression = max(nums, key=len) if nums else user_message
-        return run_calculator(expression.strip())
+        return run_calculator(user_message)
     elif tool_name == "datetime":
         return run_datetime(user_message)
     elif tool_name == "web_search":

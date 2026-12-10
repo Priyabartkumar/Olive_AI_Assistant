@@ -16,15 +16,15 @@ class ConversationMemory:
         self.store.add(
             doc_id=doc_id,
             text=content,
+            session_id=self.session_id,
             metadata={
                 "role": role,
-                "session_id": self.session_id,
                 "timestamp": time.time(),
             },
         )
 
     def retrieve_context(self, query: str) -> str:
-        hits = self.store.query(query, top_k=TOP_K_RESULTS)
+        hits = self.store.query(query, session_id=self.session_id, top_k=TOP_K_RESULTS)
         if not hits:
             return ""
         context_parts = []
@@ -53,7 +53,12 @@ class ConversationMemory:
     def get_recent(self) -> list[dict]:
         return list(self.recent_messages)
 
+    @property
+    def count(self) -> int:
+        """Turns stored for this session only."""
+        return self.store.count(self.session_id)
+
     def clear(self):
         self.recent_messages.clear()
-        self.store.clear()
+        self.store.clear(self.session_id)
         self.session_id = str(uuid.uuid4())
